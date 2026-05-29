@@ -25,18 +25,20 @@ import (
 
 // config holds runtime configuration sourced from the environment.
 type config struct {
-	addr     string // listen address, e.g. ":8080"
-	password string // APP_PASSWORD; empty disables auth (not recommended)
-	dataDir  string // persistent dir for cookies.txt
-	workDir  string // scratch dir for in-progress downloads
+	addr        string // listen address, e.g. ":8080"
+	password    string // APP_PASSWORD; empty disables auth (not recommended)
+	dataDir     string // persistent dir for cookies.txt
+	workDir     string // scratch dir for in-progress downloads
+	translateSh string // path to translate_srt.py
 }
 
 func loadConfig() config {
 	c := config{
-		addr:     ":" + envOr("PORT", "8080"),
-		password: os.Getenv("APP_PASSWORD"),
-		dataDir:  envOr("DATA_DIR", "/data"),
-		workDir:  envOr("WORK_DIR", filepath.Join(os.TempDir(), "yws-jobs")),
+		addr:        ":" + envOr("PORT", "8080"),
+		password:    os.Getenv("APP_PASSWORD"),
+		dataDir:     envOr("DATA_DIR", "/data"),
+		workDir:     envOr("WORK_DIR", filepath.Join(os.TempDir(), "yws-jobs")),
+		translateSh: envOr("TRANSLATE_SCRIPT", "translate_srt.py"),
 	}
 	return c
 }
@@ -479,37 +481,80 @@ func (s *server) downloadVideo(ctx context.Context, j *job, opts downloadOpts) (
 	return newestMP4(j.dir)
 }
 
-// fetchSubtitles downloads just the subtitle track (no video) into the job dir
-// and returns the path to a .srt, retrying on 429 with backoff. It returns
-// ("", nil) when the video simply has no subtitles in the requested language.
+// fetchSubtitles obtains a subtitle in opts.subLang as an .srt.
+//
+// YouTube blocks on-the-fly *translation* (the tlang= endpoint) with HTTP 429,
+// while native-language captions download fine. So we never ask YouTube to
+// translate: we download the video's native captions and, if their language
+// differs from the target, translate the .srt ourselves. Returns ("", nil)
+// when no usable subtitle exists.
 func (s *server) fetchSubtitles(ctx context.Context, j *job, opts downloadOpts) (string, error) {
-	// Native language plus any machine-translated variant (iw-en, ...).
-	subPattern := opts.subLang + "," + opts.subLang + "-.*"
+	src := s.detectLang(ctx, j, opts.url)
+	j.publish("Source caption language: " + src)
+
+	// Download the native caption only (no translation -> no 429).
 	args := append(s.baseArgs(j),
 		"--skip-download",
 		"--write-subs",
 		"--write-auto-subs",
-		"--sub-langs", subPattern,
+		"--sub-langs", src,
 		"--convert-subs", "srt",
 		"-o", filepath.Join(j.dir, "%(title)s [%(id)s].%(ext)s"),
 		opts.url,
 	)
-
-	// Make a SINGLE gentle attempt. YouTube rate-limits the subtitle endpoint
-	// per video, and a 429 there does not clear in seconds - it needs hours.
-	// Retrying in a tight loop (each re-extracting the video) only deepens the
-	// throttle, so we deliberately do not retry: one try, then fall back to
-	// delivering the video without subtitles.
-	j.publish("Downloading subtitles...")
+	j.publish("Downloading native subtitles...")
 	err := runStreaming(ctx, j, "", "yt-dlp", args)
+	srt := newestExt(j.dir, ".srt")
+	if srt == "" {
+		if isRateLimited(err) {
+			j.publish("NOTE: YouTube is rate-limiting this video's captions right now. The video is fine - wait a while and re-run to get subtitles.")
+		}
+		return "", err
+	}
 
-	if srt := newestExt(j.dir, ".srt"); srt != "" {
+	// Already in the target language? Use it directly.
+	if sameLang(src, opts.subLang) {
 		return srt, nil
 	}
-	if isRateLimited(err) {
-		j.publish("NOTE: YouTube is rate-limiting this video's subtitles (too many recent requests for it). The video itself is fine - wait a while (often a few hours) and re-run the same URL to get the subtitles.")
+
+	// Translate the native .srt to the target language ourselves.
+	j.publish(fmt.Sprintf("Translating subtitles %s -> %s...", src, opts.subLang))
+	out := strings.TrimSuffix(srt, filepath.Ext(srt)) + "." + opts.subLang + ".translated.srt"
+	terr := runStreaming(ctx, j, "", "python3", []string{s.cfg.translateSh, srt, out, opts.subLang})
+	if terr != nil {
+		j.publish("WARNING: translation failed (" + terr.Error() + ") - using the original-language subtitles instead.")
+		return srt, nil
 	}
-	return "", err
+	return out, nil
+}
+
+// detectLang returns the video's native caption language code (e.g. "en"),
+// defaulting to "en" when YouTube does not report one.
+func (s *server) detectLang(ctx context.Context, j *job, url string) string {
+	args := append(s.baseArgs(j), "--skip-download", "--print", "%(language)s", url)
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	out, err := cmd.Output()
+	lang := strings.TrimSpace(string(out))
+	if err != nil || lang == "" || lang == "NA" || lang == "none" {
+		return "en"
+	}
+	// %(language)s can be a BCP-47 tag like "en-US"; keep the base.
+	if i := strings.IndexAny(lang, "-_"); i > 0 {
+		lang = lang[:i]
+	}
+	return lang
+}
+
+// sameLang reports whether two subtitle codes refer to the same language,
+// accounting for the iw/he Hebrew alias.
+func sameLang(a, b string) bool {
+	norm := func(c string) string {
+		if c == "he" {
+			return "iw"
+		}
+		return c
+	}
+	return norm(a) == norm(b)
 }
 
 // embedSubs muxes an .srt into the mp4 as a soft (mov_text) track.

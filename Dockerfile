@@ -16,14 +16,18 @@ FROM alpine:3.20
 # cuts down on bot-checks / 429s (notably on the subtitle endpoint). It must
 # be pinned <0.15: this yt-dlp marks curl_cffi 0.15+ "unsupported" and then
 # refuses to load the impersonation handler at all. ca-certificates for HTTPS.
+# deep-translator translates native captions into the target language locally,
+# because YouTube blocks its own on-the-fly caption translation with HTTP 429.
 RUN apk add --no-cache ffmpeg python3 py3-pip nodejs ca-certificates \
-    && pip install --no-cache-dir --break-system-packages yt-dlp 'curl_cffi>=0.11,<0.15'
+    && pip install --no-cache-dir --break-system-packages yt-dlp 'curl_cffi>=0.11,<0.15' deep-translator
 
 COPY --from=build /out/you-with-sub /usr/local/bin/you-with-sub
+COPY translate_srt.py /app/translate_srt.py
 
 ENV PORT=8080 \
     DATA_DIR=/data \
-    WORK_DIR=/tmp/yws-jobs
+    WORK_DIR=/tmp/yws-jobs \
+    TRANSLATE_SCRIPT=/app/translate_srt.py
 VOLUME ["/data"]
 EXPOSE 8080
 

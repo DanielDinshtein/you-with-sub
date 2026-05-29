@@ -72,6 +72,15 @@ const indexHTML = `<!DOCTYPE html>
           <option value="fr">French (fr)</option>
         </select>
       </div>
+      <div>
+        <label for="quality">Quality</label>
+        <select id="quality">
+          <option value="1080">1080p (largest)</option>
+          <option value="720" selected>720p (recommended)</option>
+          <option value="480">480p (smallest)</option>
+          <option value="best">Best available</option>
+        </select>
+      </div>
     </div>
 
     <div class="checks">
@@ -125,6 +134,7 @@ $('go').addEventListener('click', async () => {
   const body = new URLSearchParams({
     url,
     lang: $('lang').value,
+    quality: $('quality').value,
     burnIn: $('burnIn').checked,
     noSubs: $('noSubs').checked,
     keepCodec: $('keepCodec').checked,

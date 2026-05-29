@@ -239,11 +239,12 @@ func (s *server) handleStartJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opts := downloadOpts{
-		url:            url,
-		subLang:        strOr(strings.TrimSpace(r.FormValue("lang")), "iw"),
-		burnIn:         r.FormValue("burnIn") == "true",
-		keepCodec:      r.FormValue("keepCodec") == "true",
-		noSubs:         r.FormValue("noSubs") == "true",
+		url:       url,
+		subLang:   strOr(strings.TrimSpace(r.FormValue("lang")), "iw"),
+		quality:   strOr(strings.TrimSpace(r.FormValue("quality")), "720"),
+		burnIn:    r.FormValue("burnIn") == "true",
+		keepCodec: r.FormValue("keepCodec") == "true",
+		noSubs:    r.FormValue("noSubs") == "true",
 	}
 
 	s.mu.Lock()
@@ -377,6 +378,7 @@ func (s *server) handleJobFile(w http.ResponseWriter, r *http.Request) {
 type downloadOpts struct {
 	url       string
 	subLang   string
+	quality   string // max resolution height: "1080", "720", "480", or "best"
 	burnIn    bool
 	keepCodec bool
 	noSubs    bool
@@ -460,10 +462,7 @@ func (s *server) baseArgs(j *job) []string {
 }
 
 func (s *server) downloadVideo(ctx context.Context, j *job, opts downloadOpts) (string, error) {
-	format := "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[vcodec^=avc1]+ba/b[ext=mp4]/b"
-	if opts.keepCodec {
-		format = "bestvideo+bestaudio/best"
-	}
+	format := videoFormat(opts)
 
 	args := append(s.baseArgs(j),
 		"-f", format,
@@ -479,6 +478,24 @@ func (s *server) downloadVideo(ctx context.Context, j *job, opts downloadOpts) (
 		return "", err
 	}
 	return newestMP4(j.dir)
+}
+
+// videoFormat builds the yt-dlp -f selector, capping resolution to opts.quality
+// and (unless keepCodec) preferring H.264 for QuickTime compatibility. A final
+// bare "b" fallback guarantees we get *something* even if no stream matches.
+func videoFormat(opts downloadOpts) string {
+	h := ""
+	switch opts.quality {
+	case "", "best":
+		h = "" // no cap
+	default:
+		h = "[height<=" + opts.quality + "]"
+	}
+	if opts.keepCodec {
+		return "bv*" + h + "+ba/b" + h + "/bv*+ba/b"
+	}
+	avc := "bv*[vcodec^=avc1]" + h
+	return avc + "+ba[ext=m4a]/" + avc + "+ba/b[ext=mp4]" + h + "/b" + h + "/b"
 }
 
 // fetchSubtitles obtains a subtitle in opts.subLang as an .srt.

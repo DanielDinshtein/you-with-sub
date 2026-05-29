@@ -1,0 +1,35 @@
+# Render Blueprint (https://render.com/docs/blueprint-spec).
+#
+# This is independent of the Fly deployment - having both is fine. To use it:
+#   1. Push this repo to GitHub.
+#   2. In Render: New -> Blueprint -> pick this repo. It reads this file.
+#   3. Set APP_PASSWORD when prompted (it is marked sync:false, so Render asks).
+#   4. After the first deploy, open the URL, log in, and upload cookies.txt.
+#
+# Free-tier notes:
+#   - The service SLEEPS after ~15 min idle; the next request cold-starts it.
+#   - Free has NO persistent disk, so the filesystem is ephemeral: cookies.txt
+#     is lost on restart/cold-start and must be re-uploaded. To make cookies
+#     persistent, switch `plan` to a paid tier and add a `disk` (see below).
+services:
+  - type: web
+    name: you-with-sub
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: APP_PASSWORD
+        sync: false        # Render prompts for this; never stored in the repo
+      - key: PORT
+        value: "8080"
+      - key: DATA_DIR
+        value: /data
+      - key: WORK_DIR
+        value: /tmp/yws-jobs
+    # To persist cookies across restarts, move to a paid plan and uncomment:
+    # plan: starter
+    # disk:
+    #   name: yws-data
+    #   mountPath: /data
+    #   sizeGB: 1

@@ -206,6 +206,13 @@ func (s *server) cleanupLoop() {
 
 func (s *server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Unauthenticated liveness check for platform health probes (Render,
+		// etc.), which expect a 2xx and can't supply Basic-Auth credentials.
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "ok")
+			return
+		}
 		if s.cfg.password == "" {
 			next.ServeHTTP(w, r)
 			return

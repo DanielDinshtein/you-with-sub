@@ -512,17 +512,18 @@ func (s *server) fetchSubtitles(ctx context.Context, j *job, opts downloadOpts) 
 		return "", err
 	}
 
-	// Already in the target language? Use it directly.
+	// Always post-process: the cleaner collapses YouTube's rolling auto-caption
+	// format (duplicated lines + phantom cues) that otherwise looks unsynced,
+	// and it translates to the target language when the source differs.
 	if sameLang(src, opts.subLang) {
-		return srt, nil
+		j.publish("Cleaning subtitles...")
+	} else {
+		j.publish(fmt.Sprintf("Cleaning and translating subtitles %s -> %s...", src, opts.subLang))
 	}
-
-	// Translate the native .srt to the target language ourselves.
-	j.publish(fmt.Sprintf("Translating subtitles %s -> %s...", src, opts.subLang))
-	out := strings.TrimSuffix(srt, filepath.Ext(srt)) + "." + opts.subLang + ".translated.srt"
-	terr := runStreaming(ctx, j, "", "python3", []string{s.cfg.translateSh, srt, out, opts.subLang})
+	out := strings.TrimSuffix(srt, filepath.Ext(srt)) + ".clean.srt"
+	terr := runStreaming(ctx, j, "", "python3", []string{s.cfg.translateSh, srt, out, opts.subLang, src})
 	if terr != nil {
-		j.publish("WARNING: translation failed (" + terr.Error() + ") - using the original-language subtitles instead.")
+		j.publish("WARNING: subtitle post-processing failed (" + terr.Error() + ") - using the raw subtitles instead.")
 		return srt, nil
 	}
 	return out, nil

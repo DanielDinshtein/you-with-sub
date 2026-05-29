@@ -384,41 +384,58 @@ func (s *server) runJob(j *job, opts downloadOpts) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 
-	file, err := s.download(ctx, j, opts)
+	// Step 1: download the video on its own. This is reliable - the failures
+	// we see are isolated to the subtitle endpoint, so keeping subtitles out
+	// of this command means the video always lands.
+	file, err := s.downloadVideo(ctx, j, opts)
 	if err != nil {
 		j.publish("ERROR: " + err.Error())
 		j.finish(jobError, "", err.Error())
 		return
 	}
 
-	if opts.burnIn && !opts.noSubs {
-		burned, berr := s.burnIn(ctx, j, file)
-		if berr != nil {
-			j.publish("ERROR (burn-in): " + berr.Error())
-			j.finish(jobError, "", berr.Error())
-			return
-		}
-		file = burned
+	if opts.noSubs {
+		j.publish("Done: " + filepath.Base(file))
+		j.finish(jobDone, file, "")
+		return
 	}
 
-	j.publish("Done: " + filepath.Base(file))
-	j.finish(jobDone, file, "")
+	// Step 2: fetch subtitles separately, with our own retry/backoff - yt-dlp
+	// does not retry subtitle downloads itself, and YouTube's subtitle endpoint
+	// 429s readily from server IPs. If they never arrive, we still deliver the
+	// video rather than failing the whole job.
+	srt, serr := s.fetchSubtitles(ctx, j, opts)
+	if serr != nil || srt == "" {
+		j.publish("WARNING: subtitles unavailable (" + subErrReason(serr) + ") - delivering the video without subtitles. Try again shortly to get subs.")
+		j.publish("Done (no subs): " + filepath.Base(file))
+		j.finish(jobDone, file, "")
+		return
+	}
+
+	// Step 3: combine subtitles with the video.
+	var out string
+	if opts.burnIn {
+		out, err = s.burnIn(ctx, j, file, srt)
+	} else {
+		out, err = s.embedSubs(ctx, j, file, srt, opts.subLang)
+	}
+	if err != nil {
+		// Combining failed - still hand back the plain video.
+		j.publish("WARNING: could not attach subtitles (" + err.Error() + ") - delivering video without them.")
+		j.publish("Done (no subs): " + filepath.Base(file))
+		j.finish(jobDone, file, "")
+		return
+	}
+
+	j.publish("Done: " + filepath.Base(out))
+	j.finish(jobDone, out, "")
 }
 
-func (s *server) download(ctx context.Context, j *job, opts downloadOpts) (string, error) {
-	format := "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[vcodec^=avc1]+ba/b[ext=mp4]/b"
-	if opts.keepCodec {
-		format = "bestvideo+bestaudio/best"
-	}
-
+// baseArgs are the flags every yt-dlp invocation shares.
+func (s *server) baseArgs(j *job) []string {
 	args := []string{
-		"-f", format,
-		"--merge-output-format", "mp4",
-		"-o", filepath.Join(j.dir, "%(title)s [%(id)s].%(ext)s"),
-		"--no-mtime",
 		"--newline",
 		"--no-playlist",
-		"--restrict-filenames",
 		// node solves YouTube's player JS challenges; without a supported
 		// runtime extraction is degraded. It is not enabled by default, so
 		// name it explicitly. Harmless if node is absent (yt-dlp warns only).
@@ -427,58 +444,119 @@ func (s *server) download(ctx context.Context, j *job, opts downloadOpts) (strin
 		// when a video needs it. Recommended by yt-dlp; without it some
 		// videos drop formats or fail the "n" challenge.
 		"--remote-components", "ejs:github",
-		// Back off and retry on rate limits (the subtitle endpoint 429s
-		// readily from server IPs). Combined with browser impersonation
-		// (curl_cffi) this clears most transient 429s.
+		// Back off and retry on rate limits.
 		"--extractor-retries", "5",
 		"--retry-sleep", "http:exp=1:30",
 	}
-
-	if !opts.noSubs {
-		// Native language plus any machine-translated variant (iw-en, ...).
-		subPattern := opts.subLang + "," + opts.subLang + "-.*"
-		args = append(args,
-			"--write-subs",
-			"--write-auto-subs",
-			"--sub-langs", subPattern,
-			"--convert-subs", "srt",
-			"--embed-subs",
-		)
-	}
-
 	if _, err := os.Stat(s.cookiesPath()); err == nil {
 		args = append(args, "--cookies", s.cookiesPath())
 		j.publish("Using uploaded cookies.txt")
 	} else {
 		j.publish("No cookies.txt uploaded - expect 429 / bot-check on a server IP.")
 	}
+	return args
+}
 
-	args = append(args, opts.url)
+func (s *server) downloadVideo(ctx context.Context, j *job, opts downloadOpts) (string, error) {
+	format := "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[vcodec^=avc1]+ba/b[ext=mp4]/b"
+	if opts.keepCodec {
+		format = "bestvideo+bestaudio/best"
+	}
 
-	j.publish("Running: yt-dlp " + strings.Join(args, " "))
+	args := append(s.baseArgs(j),
+		"-f", format,
+		"--merge-output-format", "mp4",
+		"-o", filepath.Join(j.dir, "%(title)s [%(id)s].%(ext)s"),
+		"--no-mtime",
+		"--restrict-filenames",
+		opts.url,
+	)
+
+	j.publish("Downloading video...")
 	if err := runStreaming(ctx, j, "", "yt-dlp", args); err != nil {
 		return "", err
 	}
-
 	return newestMP4(j.dir)
 }
 
-func (s *server) burnIn(ctx context.Context, j *job, mp4 string) (string, error) {
-	// Extract the first embedded subtitle track to a fixed, simple filename
-	// inside the job dir. Using a plain ASCII basename (and running ffmpeg with
-	// its working dir set to the job dir) sidesteps the subtitles-filter path
-	// escaping trap entirely - colons, spaces, brackets and Windows drive
-	// letters all break the filtergraph mini-language otherwise.
-	const subsName = "subs.srt"
-	srt := filepath.Join(j.dir, subsName)
-	j.publish("Extracting embedded subtitles for burn-in...")
-	if err := runStreaming(ctx, j, j.dir, "ffmpeg", []string{"-y", "-i", mp4, "-map", "0:s:0", srt}); err != nil {
-		return "", fmt.Errorf("no embedded subtitle track to burn in: %w", err)
+// fetchSubtitles downloads just the subtitle track (no video) into the job dir
+// and returns the path to a .srt, retrying on 429 with backoff. It returns
+// ("", nil) when the video simply has no subtitles in the requested language.
+func (s *server) fetchSubtitles(ctx context.Context, j *job, opts downloadOpts) (string, error) {
+	// Native language plus any machine-translated variant (iw-en, ...).
+	subPattern := opts.subLang + "," + opts.subLang + "-.*"
+	args := append(s.baseArgs(j),
+		"--skip-download",
+		"--write-subs",
+		"--write-auto-subs",
+		"--sub-langs", subPattern,
+		"--convert-subs", "srt",
+		"-o", filepath.Join(j.dir, "%(title)s [%(id)s].%(ext)s"),
+		opts.url,
+	)
+
+	// Retry the whole subtitle fetch on rate limits; the first video already
+	// downloaded, so this is the only flaky part left.
+	delays := []time.Duration{0, 8 * time.Second, 20 * time.Second, 40 * time.Second}
+	var lastErr error
+	for attempt, d := range delays {
+		if d > 0 {
+			j.publish(fmt.Sprintf("Subtitle fetch rate-limited; retrying in %s (attempt %d)...", d, attempt+1))
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(d):
+			}
+		} else {
+			j.publish("Downloading subtitles...")
+		}
+		lastErr = runStreaming(ctx, j, "", "yt-dlp", args)
+		if lastErr == nil {
+			break
+		}
+		if !isRateLimited(lastErr) {
+			// A non-429 failure here usually means "no subs in this language" -
+			// not worth retrying.
+			break
+		}
 	}
-	defer os.Remove(srt)
+
+	srt := newestExt(j.dir, ".srt")
+	if srt != "" {
+		return srt, nil
+	}
+	return "", lastErr
+}
+
+// embedSubs muxes an .srt into the mp4 as a soft (mov_text) track.
+func (s *server) embedSubs(ctx context.Context, j *job, mp4, srt, lang string) (string, error) {
+	out := strings.TrimSuffix(mp4, filepath.Ext(mp4)) + ".subbed.mp4"
+	j.publish("Embedding subtitles...")
+	args := []string{
+		"-y", "-i", mp4, "-i", srt,
+		"-c", "copy", "-c:s", "mov_text",
+		"-metadata:s:s:0", "language=" + iso639_2(lang),
+		"-movflags", "+faststart",
+		out,
+	}
+	if err := runStreaming(ctx, j, "", "ffmpeg", args); err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+func (s *server) burnIn(ctx context.Context, j *job, mp4, srt string) (string, error) {
+	// Copy the subtitle to a fixed, simple basename inside the job dir and run
+	// ffmpeg with its working dir set there. A plain ASCII basename sidesteps
+	// the subtitles-filter path escaping trap entirely - colons, spaces,
+	// brackets and Windows drive letters all break the filtergraph otherwise.
+	const subsName = "burn.srt"
+	if err := copyFile(srt, filepath.Join(j.dir, subsName)); err != nil {
+		return "", err
+	}
+	defer os.Remove(filepath.Join(j.dir, subsName))
 
 	out := strings.TrimSuffix(mp4, filepath.Ext(mp4)) + ".burned.mp4"
-
 	j.publish("Burning subtitles into video (re-encode)...")
 	err := runStreaming(ctx, j, j.dir, "ffmpeg", []string{
 		"-y", "-i", mp4,
@@ -495,6 +573,61 @@ func (s *server) burnIn(ctx context.Context, j *job, mp4 string) (string, error)
 		return "", err
 	}
 	return out, nil
+}
+
+// isRateLimited reports whether an error looks like an HTTP 429 from YouTube.
+func isRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "429") || strings.Contains(msg, "Too Many Requests")
+}
+
+func subErrReason(err error) string {
+	if err == nil {
+		return "none found in this language"
+	}
+	if isRateLimited(err) {
+		return "YouTube rate limit (429)"
+	}
+	return "download failed"
+}
+
+// iso639_2 maps a few common subtitle language codes to the 3-letter codes
+// MP4 metadata expects. Falls back to the input unchanged.
+func iso639_2(code string) string {
+	switch code {
+	case "iw", "he":
+		return "heb"
+	case "en":
+		return "eng"
+	case "ar":
+		return "ara"
+	case "ru":
+		return "rus"
+	case "es":
+		return "spa"
+	case "fr":
+		return "fra"
+	default:
+		return code
+	}
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
 }
 
 // isMissingSubtitlesFilter reports whether an ffmpeg failure is due to the
@@ -565,14 +698,23 @@ func runStreaming(ctx context.Context, j *job, dir, name string, args []string) 
 // ---------------------------------------------------------------------------
 
 func newestMP4(dir string) (string, error) {
+	if f := newestExt(dir, ".mp4"); f != "" {
+		return f, nil
+	}
+	return "", errors.New("no mp4 produced")
+}
+
+// newestExt returns the most recently modified file in dir with the given
+// extension, or "" if none.
+func newestExt(dir, ext string) string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return ""
 	}
 	var best string
 	var bestMod time.Time
 	for _, e := range entries {
-		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".mp4") {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ext) {
 			continue
 		}
 		info, err := e.Info()
@@ -584,10 +726,7 @@ func newestMP4(dir string) (string, error) {
 			best = filepath.Join(dir, e.Name())
 		}
 	}
-	if best == "" {
-		return "", errors.New("no mp4 produced")
-	}
-	return best, nil
+	return best
 }
 
 var nonToken = regexp.MustCompile(`[^A-Za-z0-9._-]`)

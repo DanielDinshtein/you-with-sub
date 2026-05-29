@@ -495,37 +495,21 @@ func (s *server) fetchSubtitles(ctx context.Context, j *job, opts downloadOpts) 
 		opts.url,
 	)
 
-	// Retry the whole subtitle fetch on rate limits; the first video already
-	// downloaded, so this is the only flaky part left.
-	delays := []time.Duration{0, 8 * time.Second, 20 * time.Second, 40 * time.Second}
-	var lastErr error
-	for attempt, d := range delays {
-		if d > 0 {
-			j.publish(fmt.Sprintf("Subtitle fetch rate-limited; retrying in %s (attempt %d)...", d, attempt+1))
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(d):
-			}
-		} else {
-			j.publish("Downloading subtitles...")
-		}
-		lastErr = runStreaming(ctx, j, "", "yt-dlp", args)
-		if lastErr == nil {
-			break
-		}
-		if !isRateLimited(lastErr) {
-			// A non-429 failure here usually means "no subs in this language" -
-			// not worth retrying.
-			break
-		}
-	}
+	// Make a SINGLE gentle attempt. YouTube rate-limits the subtitle endpoint
+	// per video, and a 429 there does not clear in seconds - it needs hours.
+	// Retrying in a tight loop (each re-extracting the video) only deepens the
+	// throttle, so we deliberately do not retry: one try, then fall back to
+	// delivering the video without subtitles.
+	j.publish("Downloading subtitles...")
+	err := runStreaming(ctx, j, "", "yt-dlp", args)
 
-	srt := newestExt(j.dir, ".srt")
-	if srt != "" {
+	if srt := newestExt(j.dir, ".srt"); srt != "" {
 		return srt, nil
 	}
-	return "", lastErr
+	if isRateLimited(err) {
+		j.publish("NOTE: YouTube is rate-limiting this video's subtitles (too many recent requests for it). The video itself is fine - wait a while (often a few hours) and re-run the same URL to get the subtitles.")
+	}
+	return "", err
 }
 
 // embedSubs muxes an .srt into the mp4 as a soft (mov_text) track.

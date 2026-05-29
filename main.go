@@ -59,12 +59,20 @@ func main() {
 	if err := os.MkdirAll(cfg.workDir, 0o755); err != nil {
 		log.Fatalf("create work dir: %v", err)
 	}
+	// Clear any leftover job dirs from a previous run.
+	if entries, err := os.ReadDir(cfg.workDir); err == nil {
+		for _, e := range entries {
+			_ = os.RemoveAll(filepath.Join(cfg.workDir, e.Name()))
+		}
+	}
 
 	if cfg.password == "" {
 		log.Println("WARNING: APP_PASSWORD is unset - the server is open to anyone who finds the URL.")
 	}
 
 	srv := newServer(cfg)
+	go srv.cleanupLoop()
+
 	httpSrv := &http.Server{
 		Addr:    cfg.addr,
 		Handler: srv.routes(),
@@ -91,11 +99,12 @@ const (
 // job is a single download in flight. Progress lines are fanned out to any
 // connected SSE listeners.
 type job struct {
-	id    string
-	dir   string // scratch dir for this job
-	state jobState
-	file  string // final mp4 path once done
-	errMsg string
+	id      string
+	dir     string // scratch dir for this job
+	created time.Time
+	state   jobState
+	file    string // final mp4 path once done
+	errMsg  string
 
 	mu        sync.Mutex
 	lines     []string             // buffered progress lines (for late subscribers)
@@ -163,6 +172,32 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/cookies", s.handleUploadCookies)
 	mux.HandleFunc("GET /api/cookies", s.handleCookiesStatus)
 	return s.withAuth(mux)
+}
+
+// cleanupLoop periodically removes finished jobs (their scratch dir and the
+// in-memory record) once they age past a TTL, so the work dir and the jobs map
+// don't grow without bound. The TTL leaves a comfortable window for the browser
+// to fetch the finished file.
+func (s *server) cleanupLoop() {
+	const (
+		interval = 10 * time.Minute
+		ttl      = time.Hour
+	)
+	for {
+		time.Sleep(interval)
+		cutoff := time.Now().Add(-ttl)
+		s.mu.Lock()
+		for id, j := range s.jobs {
+			j.mu.Lock()
+			finished := j.state == jobDone || j.state == jobError
+			j.mu.Unlock()
+			if finished && j.created.Before(cutoff) {
+				_ = os.RemoveAll(j.dir)
+				delete(s.jobs, id)
+			}
+		}
+		s.mu.Unlock()
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +296,7 @@ func (s *server) handleStartJob(w http.ResponseWriter, r *http.Request) {
 	j := &job{
 		id:        id,
 		dir:       jobDir,
+		created:   time.Now(),
 		state:     jobRunning,
 		listeners: make(map[chan string]struct{}),
 		done:      make(chan struct{}),

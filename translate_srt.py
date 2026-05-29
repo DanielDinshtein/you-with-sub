@@ -107,11 +107,12 @@ def merge_end(timing_a, timing_b):
         return timing_a
 
 
-def chunked(items, max_chars):
+def chunked(items, max_chars, max_items):
+    """Group items into batches under both a character and a count budget."""
     batch, size = [], 0
     for item in items:
         ln = len(item[1]) + 1
-        if batch and size + ln > max_chars:
+        if batch and (size + ln > max_chars or len(batch) >= max_items):
             yield batch
             batch, size = [], 0
         batch.append(item)
@@ -121,21 +122,35 @@ def chunked(items, max_chars):
 
 
 def translate_cues(cues, target):
+    """Translate cue text, sending many cues per request (joined by newlines)
+    so we make a handful of HTTP calls instead of one per cue. Google preserves
+    the line breaks 1:1; if a batch ever comes back with a different line count
+    we fall back to per-cue translation for just that batch."""
     texts = [(i, " ".join(c.lines).strip()) for i, c in enumerate(cues)]
     translatable = [(i, t) for (i, t) in texts if t]
     translator = GoogleTranslator(source="auto", target=target)
     results = {}
-    for batch in chunked(translatable, 4500):
-        sources = [t for (_, t) in batch]
+    # ~4000 chars and <=50 cues per request keeps us under Google's ~5000-char
+    # limit and keeps line-count drift unlikely.
+    for batch in chunked(translatable, 4000, 50):
+        idxs = [i for (i, _) in batch]
+        srcs = [t for (_, t) in batch]
         try:
-            out = translator.translate_batch(sources)
-        except Exception as e:  # noqa: BLE001
-            print(f"batch translate failed: {e}", file=sys.stderr)
-            out = sources
-        for (idx, _), val in zip(batch, out):
-            results[idx] = val or ""
+            joined = translator.translate("\n".join(srcs)) or ""
+            parts = joined.split("\n")
+            if len(parts) == len(srcs):
+                for i, p in zip(idxs, parts):
+                    results[i] = p.strip()
+                continue
+            print(f"line-count drift ({len(parts)} vs {len(srcs)}); per-cue fallback", file=sys.stderr)
+            for i, p in zip(idxs, translator.translate_batch(srcs)):
+                results[i] = (p or "").strip()
+        except Exception as e:  # noqa: BLE001 - keep originals for this batch
+            print(f"translate failed: {e}", file=sys.stderr)
+            for i, t in zip(idxs, srcs):
+                results[i] = t
     for i, cue in enumerate(cues):
-        if i in results:
+        if results.get(i):
             cue.lines = [results[i]]
 
 

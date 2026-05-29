@@ -427,6 +427,11 @@ func (s *server) download(ctx context.Context, j *job, opts downloadOpts) (strin
 		// when a video needs it. Recommended by yt-dlp; without it some
 		// videos drop formats or fail the "n" challenge.
 		"--remote-components", "ejs:github",
+		// Back off and retry on rate limits (the subtitle endpoint 429s
+		// readily from server IPs). Combined with browser impersonation
+		// (curl_cffi) this clears most transient 429s.
+		"--extractor-retries", "5",
+		"--retry-sleep", "http:exp=1:30",
 	}
 
 	if !opts.noSubs {

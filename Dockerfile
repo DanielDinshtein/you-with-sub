@@ -13,9 +13,11 @@ FROM alpine:3.20
 # (without a supported runtime, extraction is degraded and many videos fail -
 # Alpine's deno is too old, so we use node and pass --js-runtimes node);
 # curl_cffi lets yt-dlp impersonate a real browser's TLS fingerprint, which
-# cuts down on bot-checks / 429s; ca-certificates for HTTPS.
+# cuts down on bot-checks / 429s (notably on the subtitle endpoint). It must
+# be pinned <0.15: this yt-dlp marks curl_cffi 0.15+ "unsupported" and then
+# refuses to load the impersonation handler at all. ca-certificates for HTTPS.
 RUN apk add --no-cache ffmpeg python3 py3-pip nodejs ca-certificates \
-    && pip install --no-cache-dir --break-system-packages yt-dlp curl_cffi
+    && pip install --no-cache-dir --break-system-packages yt-dlp 'curl_cffi>=0.11,<0.15'
 
 COPY --from=build /out/you-with-sub /usr/local/bin/you-with-sub
 

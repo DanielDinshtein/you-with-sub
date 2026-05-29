@@ -1,0 +1,34 @@
+# Fly.io config. Rename the app, then:
+#   fly launch --no-deploy        (or `fly apps create you-with-sub`)
+#   fly volume create yws_data --size 3 --region <your-region>
+#   fly secrets set APP_PASSWORD=your-strong-password
+#   fly deploy
+app = "you-with-sub"
+primary_region = "fra"   # pick one near you: https://fly.io/docs/reference/regions/
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  DATA_DIR = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Suspend when idle to save money; an active download keeps the machine up,
+  # so SSE progress streams aren't cut. Set min_machines_running = 1 if you
+  # dislike the first-request wake latency.
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[mounts]]
+  source = "yws_data"
+  destination = "/data"
+
+[[vm]]
+  # Transcoding (burn-in) is CPU-heavy; give it a bit of headroom.
+  cpu_kind = "shared"
+  cpus = 2
+  memory = "2gb"

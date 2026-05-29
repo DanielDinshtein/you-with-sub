@@ -1,0 +1,10 @@
+# Built binary
+/you-with-sub
+
+# Local runtime dirs
+/data/
+/work/
+
+# Cookies (never commit credentials)
+cookies.txt
+*.cookies.txt

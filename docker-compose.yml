@@ -1,0 +1,20 @@
+# For running on any VPS (Hetzner, DigitalOcean, etc.):
+#   APP_PASSWORD=your-strong-password docker compose up -d --build
+#
+# Then put it behind HTTPS with Caddy/nginx, or expose port 8080 directly.
+services:
+  you-with-sub:
+    build: .
+    image: you-with-sub
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      APP_PASSWORD: "${APP_PASSWORD:?set APP_PASSWORD}"
+      PORT: "8080"
+      DATA_DIR: "/data"
+    volumes:
+      - yws_data:/data
+
+volumes:
+  yws_data:

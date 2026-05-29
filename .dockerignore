@@ -1,0 +1,8 @@
+.git
+.idea
+*.zip
+Log at*.txt
+README.md
+fly.toml
+docker-compose.yml
+data/

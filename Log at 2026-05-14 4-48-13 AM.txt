@@ -1,0 +1,110 @@
+[14/05/2026, 4:39:08] ⏺ 1. Partial export-import — architecture supports it; here's where it'd plug in
+[14/05/2026, 4:39:08]
+[14/05/2026, 4:39:08]   The current shape is well-positioned for partial import. Less so for partial export.
+[14/05/2026, 4:39:08]
+[14/05/2026, 4:39:09]   Partial import (easy): dispatch is type-isolated, compensation is per-resource, refs are explicitly checked. To add "import only these types" or "import only resources matching a predicate":
+[14/05/2026, 4:39:13]   - validate.go / parseArchive: drop unwanted entries from the Bundle, OR
+[14/05/2026, 4:39:13]   - runCreatePhase / createType: skip types not in a wantedTypes set (one-line change in the dispatch switch)
+[14/05/2026, 4:39:13]   - CheckUnresolved already does the right thing: if a workflow references an agent you chose not to import, the ref is unresolved → hard error with a clear message
+[14/05/2026, 4:39:13]   - Conflict pre-flight is already independent per type — no changes needed
+[14/05/2026, 4:39:13]
+[14/05/2026, 4:39:13]   Partial export (more work): the bottleneck is load.go. It currently does findAll per resource type with workspace+tenant filters. To support "export only this set of workflows":
+[14/05/2026, 4:39:15]   - load.go needs to accept a filter (e.g. loadFilters{Workflows []string; IncludeTransitiveDeps bool})
+[14/05/2026, 4:39:15]   - The graph builder already traverses only what's in ec.* — so it adapts automatically
+[14/05/2026, 4:39:15]   - Transitive-dep resolution (selecting a workflow auto-includes its agent/table/connection refs) is its own logic, but the graph builder gives you the closure for free
+[14/05/2026, 4:39:15]
+[14/05/2026, 4:39:15]   Concrete extension points to design around now if you want this in mind:
+[14/05/2026, 4:39:19]   - Add an optional *ImportFilter struct to solution.Importer.Import(ctx, archive, *ImportFilter) — backward-compatible (nil = import everything). The filter holds: Types []string, Names map[type][]name, plus knobs like OnMissingRef = "fail" | "skip-resource".
+[14/05/2026, 4:39:19]   - Same for the export side: solution.Exporter.Export(ctx, w, *ExportFilter).
+[14/05/2026, 4:39:19]   - Inside the importer, push filter checks down to parseArchive (cheapest place to drop entries before any further work).
+[14/05/2026, 4:39:19]
+[14/05/2026, 4:39:19]   TL;DR: the design isn't blocking partial flows. Per-type dispatch, isolated resource files in resources/, and explicit ref resolution mean adding selection logic is a wrapper concern, not a rewrite.
+[14/05/2026, 4:39:19]
+[14/05/2026, 4:39:19]   2. solution vs solutions — keep singular
+[14/05/2026, 4:39:19]
+[14/05/2026, 4:39:20]   Codebase precedent is mixed (workspace, playbook singular; agents, connections, tables plural). The pattern I see: singular when the package represents "the concept of X"; plural when it owns a collection / has list-style ops.
+[14/05/2026, 4:39:20]
+[14/05/2026, 4:39:25]   solution represents the concept (import/export contract, schema shape). Each operation acts on one solution. The package isn't a registry of solutions. The router already says /solution/ (singular), and the feature is named "Solution Versioning."
+[14/05/2026, 4:39:25]
+[14/05/2026, 4:39:25]   Rename to solutions would be ~50 import statements touched and a single-character cosmetic shift. Skip, unless this package later grows to manage a repo of solutions (per the ticket's "Managed Solutions Repo") — that'd justify the rename.
+[14/05/2026, 4:39:25]
+[14/05/2026, 4:39:25]   3. SKILL + CLAUDE.md — both stale
+[14/05/2026, 4:39:25]
+[14/05/2026, 4:39:25]   add-exporter-resource SKILL.md ([first 40 lines confirmed]):
+[14/05/2026, 4:39:26]   - Says "Create blink-controller/components/solution/exporter/resources/<resource>.go" — that directory no longer exists
+[14/05/2026, 4:39:26]   - Only covers the export half; the importer side (Import<X> function) is now part of the same file
+[14/05/2026, 4:39:26]   - The skill name itself is now misleading
+[14/05/2026, 4:39:26]
+[14/05/2026, 4:39:26]   CLAUDE.md "Exporter / Model Parity" rule:
+[14/05/2026, 4:39:26]   - References solution/schema/ (deleted)
+[14/05/2026, 4:39:26]   - References solution/exporter/resources/ (deleted)
+[14/05/2026, 4:39:26]   - Says "exported<X> struct" — I dropped that prefix; types are just X now (e.g. resources.Workflow)
+[14/05/2026, 4:39:26]   - Doesn't mention the importer side at all
+[14/05/2026, 4:39:26]
+[14/05/2026, 4:39:26]   Recommended updates:
+[14/05/2026, 4:39:29]   - Rename skill to add-solution-resource (or refactor its name to drop "exporter" since it now covers both halves)
+[14/05/2026, 4:39:29]   - Point at solution/resources/<resource>.go as the single file to create
+[14/05/2026, 4:39:29]   - Document the joint contract: schema struct + Export<X> + Import<X> + (optionally) Refresh<X> for cycle participants
+[14/05/2026, 4:39:29]   - CLAUDE.md rule renamed "Solution / Model Parity", checks solution/resources/, drops the exported<X> prefix wording, adds the import-side consideration (does the new field need to round-trip through Import too?)
+[14/05/2026, 4:39:29]
+[14/05/2026, 4:39:29]   Want me to do this update? Concrete change is ~3 files (skill MD + CLAUDE.md + maybe rename the skill directory).
+[14/05/2026, 4:39:29]
+[14/05/2026, 4:39:29]   4. Other suggestions beyond what's already applied
+[14/05/2026, 4:39:29]
+[14/05/2026, 4:39:29]   In rough priority order:
+[14/05/2026, 4:39:29]
+[14/05/2026, 4:39:32]   #: A
+[14/05/2026, 4:39:32]   Suggestion: Update skill + CLAUDE.md (above)
+[14/05/2026, 4:39:32]   Value: High — future contributors will follow the path of least resistance
+[14/05/2026, 4:39:32]   Cost: Low
+[14/05/2026, 4:39:32]   ────────────────────────────────────────
+[14/05/2026, 4:39:32]   #: B
+[14/05/2026, 4:39:32]   Suggestion: Bundle-internal name uniqueness check for solution-as-code (the ticket's future managed-repo use case)
+[14/05/2026, 4:39:32]   Value: Medium — only matters when archives are authored outside the export tool
+[14/05/2026, 4:39:32]   Cost: Low (we already wrote and removed it; can revive with clear gating to a future "validate-only" CLI)
+[14/05/2026, 4:39:33]   ────────────────────────────────────────
+[14/05/2026, 4:39:33]   #: C
+[14/05/2026, 4:39:33]   Suggestion: Encapsulate ImportContext mutable maps (WorkflowNodes, AgentNodes, CreatedPlaybooks) behind StashWorkflow/GetStashedWorkflow methods
+[14/05/2026, 4:39:33]   Value: Low — they're internal-package state used by 2 callers; current direct access is pragmatic
+[14/05/2026, 4:39:33]   Cost: Medium
+[14/05/2026, 4:39:35]   ────────────────────────────────────────
+[14/05/2026, 4:39:35]   #: D
+[14/05/2026, 4:39:35]   Suggestion: Workspace settings restore on Import-into-existing — snapshot pre-import settings and push restore to compensation
+[14/05/2026, 4:39:35]   Value: Low — settings update is a single atomic call, partial-overwrite is rare and survives
+[14/05/2026, 4:39:35]   Cost: Medium
+[14/05/2026, 4:39:35]   ────────────────────────────────────────
+[14/05/2026, 4:39:35]   #: E
+[14/05/2026, 4:39:35]   Suggestion: Parallel knowledge uploads when an agent has many knowledge files
+[14/05/2026, 4:39:35]   Value: Low — typical agent has 1-3 knowledge files
+[14/05/2026, 4:39:35]   Cost: Low (errgroup with bounded concurrency)
+[14/05/2026, 4:39:36]   ────────────────────────────────────────
+[14/05/2026, 4:39:36]   #: F
+[14/05/2026, 4:39:36]   Suggestion: Streaming the archive instead of buffering the full JSON body
+[14/05/2026, 4:39:36]   Value: Medium under high concurrency at the 100MB cap
+[14/05/2026, 4:39:36]   Cost: High — requires multipart upload or chunked JSON
+[14/05/2026, 4:39:37]   ────────────────────────────────────────
+[14/05/2026, 4:39:37]   #: G
+[14/05/2026, 4:39:37]   Suggestion: Attachment status constants ("uploaded" / "failed" raw strings)
+[14/05/2026, 4:39:37]   Value: Low
+[14/05/2026, 4:39:37]   Cost: Low
+[14/05/2026, 4:39:37]   ────────────────────────────────────────
+[14/05/2026, 4:39:37]   #: H
+[14/05/2026, 4:39:37]   Suggestion: countsByType as a lookup table instead of a 12-case switch
+[14/05/2026, 4:39:37]   Value: Low
+[14/05/2026, 4:39:37]   Cost: Low
+[14/05/2026, 4:39:38]   ────────────────────────────────────────
+[14/05/2026, 4:39:38]   #: I
+[14/05/2026, 4:39:38]   Suggestion: Negative-path: pre-flight DB query failure — what if GetPlaybookIdsByNames itself errors? Currently returns the error, which surfaces as 500. A more graceful error would distinguish "pre-flight failed" from "validation rejected"
+[14/05/2026, 4:39:38]   Value: Low
+[14/05/2026, 4:39:38]   Cost: Low
+[14/05/2026, 4:39:38]
+[14/05/2026, 4:39:39]   The structural choices that paid off:
+[14/05/2026, 4:39:42]   - Per-resource file (resources/<X>.go) — adding a new type is one file, mechanical
+[14/05/2026, 4:39:42]   - State package — broke the import cycle cleanly; both halves can grow without coupling
+[14/05/2026, 4:39:42]   - LIFO compensation log — survives the negative-path test cleanly
+[14/05/2026, 4:39:42]   - Reference resolver as a primitive over models.Steps — neutral, reusable
+[14/05/2026, 4:39:42]   - Manifest.Type* as the one type vocabulary — fixed the cycle bug surfaced by the integration test
+[14/05/2026, 4:39:42]
+[14/05/2026, 4:39:42]   Recommendation: A and B are the cleanups worth doing before sign-off. C–I can wait until specific needs surface.
+[14/05/2026, 4:39:42]
+[14/05/2026, 4:39:42]   Want me to update the SKILL + CLAUDE.md (A) now?
